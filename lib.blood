@@ -1,0 +1,67 @@
+namespace paper_plane
+@derive(Copy, Eq, Show)
+pub enum State { Draft, Queued, Accepted, Review }
+@derive(Copy, Eq, Show)
+pub enum Error { Invalid, Conflict, Missing, Limit, Transition }
+@derive(Eq)
+pub struct Mail { pub id: str, pub to: str, pub subject: str, pub body: str, pub state: State }
+pub struct Draft { pub id: str, pub to: str, pub subject: str, pub body: str }
+pub struct Outbox { drafts: Vec<Mail> }
+pub fn create() -> Outbox { Outbox { drafts: Vec.with_capacity(8) } }
+priv fn index(o: Outbox,id: str) -> u64 fails { Error } {
+    for i in 0..o.drafts.len() { if o.drafts[i].id == id { return i } }
+    fail .Missing
+}
+pub fn get(o: Outbox,id: str) -> Mail fails { Error } { o.drafts[index(o,id)?].clone() }
+priv fn valid_header(s: str) -> bool {
+    let b: [u8] = s
+    for c in b { if c < 32 || c == 127 { return false } }
+    true
+}
+pub fn draft(mut o: Outbox, input: Draft) -> () fails { Error } {
+    let id = input.id
+    let to = input.to
+    let subject = input.subject
+    let body = input.body
+    if id.is_empty() || id.len() > 80 || to.is_empty() || to.len() > 254 || !to.contains("@") || !valid_header(to) || !valid_header(subject) || subject.len() > 200 || body.len() > 32768 { fail .Invalid }
+    if (try index(o,id)).is_ok() { fail .Conflict }
+    if o.drafts.len() >= 512 { fail .Limit }
+    o.drafts.push(Mail {id:id.clone(),to:to.clone(),subject:subject.clone(),body:body.clone(),state:.Draft})
+}
+pub fn queue(mut o: Outbox,id: str) -> Mail fails { Error } {
+    let i = index(o,id)?
+    if o.drafts[i].state == .Queued { return o.drafts[i].clone() }
+    if o.drafts[i].state != .Draft { fail .Transition }
+    o.drafts[i].state = .Queued
+    o.drafts[i].clone()
+}
+// A trusted transport worker supplies the outcome; ambiguous delivery
+// requires human review rather than automatic resend.
+pub fn outcome(mut o: Outbox,id: str,accepted: bool) -> Mail fails { Error } {
+    let i = index(o,id)?
+    if o.drafts[i].state != .Queued { fail .Transition }
+    o.drafts[i].state = if accepted { .Accepted } else { .Review }
+    o.drafts[i].clone()
+}
+test "draft queues once and accepts transport result" {
+    let o = create()
+    draft(mut o,Draft { id:"id",to:"a@example.invalid",subject:"hello",body:"body" })?
+    assert queue(mut o,"id")?.state == .Queued
+    assert queue(mut o,"id")?.state == .Queued
+    assert outcome(mut o,"id",true)?.state == .Accepted
+    assert (try queue(mut o,"id")).is_err()
+}
+test "header injection blocked" {
+    let o = create()
+    assert (try draft(mut o,Draft {id:"id",to:"a@example.invalid",subject:"hello\nBcc: b@example.invalid",body:"body"})).is_err()
+    assert (try draft(mut o,Draft {id:"id",to:"a@example.invalid\r\nBcc: b@example.invalid",subject:"hello",body:"body"})).is_err()
+    assert (try get(o,"id")).is_err()
+}
+test "ambiguous transport outcome prevents automatic resend" {
+    let o = create()
+    draft(mut o,Draft { id:"id",to:"a@example.invalid",subject:"hello",body:"body" })?
+    assert (try outcome(mut o,"id",true)).is_err()
+    queue(mut o,"id")?
+    assert outcome(mut o,"id",false)?.state == .Review
+    assert (try queue(mut o,"id")).is_err()
+}
